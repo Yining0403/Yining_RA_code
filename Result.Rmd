@@ -1,0 +1,327 @@
+---
+title: "Result"
+output:
+  word_document: default
+  pdf_document: default
+date: "2025-06-17"
+---
+
+```{r}
+# Data import and data cleaning
+library(readxl)
+library(dplyr)
+library(lubridate)
+library(stringr)
+library(readr)
+library(frontier)
+library(stargazer)
+library(plm)
+```
+
+```{r}
+### Data cleaning
+
+df <- read_excel(file.path("/Users/yiningbian/Desktop/data1.xlsx"))
+df <- df %>% mutate(year = str_remove(df$year, "年"))
+df1 <- df[1:244, ]
+df2 <- df[245:nrow(df), ] %>% select(year, GDPit, Pop)
+df1 <- df1 %>% inner_join(df2, by = "year", suffix = c("", "C"))
+
+df1 <- df1 %>%
+  mutate( tradejt = parse_number(tradejt),
+         financialjt = parse_number(financialjt),
+         ifjt = parse_number(ifjt))
+
+df1 <- df1 %>% group_by(country) %>%
+  mutate(across(where(is.numeric), ~ ifelse(is.na(.), mean(., na.rm = TRUE), .))) %>%
+  ungroup()
+
+df1 <- df1 %>% mutate(lnTij = log(Tij),
+         lnAGE65jt = log(AGE65jt),
+         lnGDPit = log(GDPit), 
+         lnGDPitC = log(GDPitC),
+         lnPop = log(Pop),
+         lnPopC = log(PopC),
+         lnDISTij = log(DISTij),
+         lnGAPijt = log(GAPijt),
+         lnCDij = log(CDij), 
+         lnwto_yearsjt = log(wto_yearsjt),
+         lnHEjt = log(HEjt)
+         )
+
+df1$year <- as.numeric(df1$year)
+
+df1 <- df1 %>% mutate(region = case_when(
+  country %in% c( "India", "Bangladesh", "Pakistan", "Philippines", "Vietnam", "Malaysia", "Singapore", "Indonesia", "United Arab Emirates", "Saudi Arabia", "Iran", "Jordan", "Egypt", "Israel", "Thailand") ~ "Asia",
+  country %in% c("Russia", "Ukraine", "Poland", "Bulgaria", "Romania", "Greece", "Croatia", "Lithuania", "Latvia", "Estonia", "Albania", "Turkey") ~ "Europe"))
+
+df1$region <- factor(df1$region)
+df1_p <- pdata.frame(df1, index = c("country","year"))
+na.omit(df1_p)
+```
+
+
+```{r}
+### For loops to select the var in sfa model
+### Find out the feasibal variables combinations 
+library(gtools)
+ineff_var <- df1 %>%
+  mutate(lnifjt = log(ifjt),
+         lnfinancialjt = log(financialjt),
+         ntradejt = log(tradejt)) %>%
+  select(BORDERij, CDij, gejt, lnGAPijt, LANGij, psjt, lnifjt, lnfinancialjt, ntradejt) %>%
+  colnames()
+
+ineff_all <- list()
+for(i in 1:5){
+  ineff <- combinations(length(ineff_var), i, v = ineff_var)
+  ineff_all <- c(ineff_all, split(ineff, seq(nrow(ineff))))
+  }
+
+alter_model <- list(
+  lnTij ~ lnGDPit + lnGDPitC + lnPop + lnPopC + lnDISTij,
+  lnTij ~ lnGDPit + lnGDPitC + lnPop + lnPopC + lnDISTij + lnwto_yearsjt,
+  lnTij ~ lnGDPit + lnGDPitC + lnPop + lnPopC + lnDISTij + lnHEjt,
+  lnTij ~ lnGDPit + lnGDPitC + lnPop + lnPopC + lnDISTij + tcmcaijt
+)
+
+results <- list()
+for (j in seq_along(alter_model)) {
+  for (i in seq_along(ineff_all)) {
+    full_formula <- as.formula(paste(deparse(alter_model[[j]]), "|", paste(ineff_all[[i]], collapse = "+")))
+    model <- tryCatch({
+      sfa(full_formula, data = df1_p, timeEffect = T, ineffDecrease = T)
+    }, error = function(e) NA, warning = function(w) NA
+)
+    
+    results[[paste0("model", j, "_ineff", i)]] <- model
+  }
+}
+results <- results[!sapply(results, function(x) is.logical(x))]
+
+library(tidyr)
+m4 <- data_frame(names(results))
+m4 <- m4 %>% separate(`names(results)`, c("eff", "ineff"), sep = "_")
+
+n_eff <- n_distinct(m4$eff)
+
+shared_ineff <- m4 %>%
+  group_by(ineff) %>%
+  summarize(eff_count = n_distinct(eff)) %>%
+  filter(eff_count == n_eff) %>%
+  select(ineff)
+
+shared_ineff <- shared_ineff %>%
+  extract(ineff, into = c("letters", "numbers"), 
+          regex = "([A-Za-z_]+)(\\d+)") %>%
+  select(numbers)
+
+select_var <- ineff_all[as.numeric(shared_ineff$numbers)]
+select_var <- select_var[sapply(select_var, length) >= 2]
+
+### Run the inefficiency part combinations selected by loop above in
+### Heterogeneity regression and select the final model
+final_result1 <- list()
+final_result2 <- list()
+select_var <- unname(select_var)
+for (i in seq_along(select_var)){
+  formula2 <- as.formula(paste("lnTij ~ lnGDPit + lnGDPitC + lnPop + lnPopC +
+                               lnDISTij", "|", paste(select_var[[i]],
+                                                     collapse = "+")))
+  model1 <- sfa(formula2, data = df1_p[df1_p$region == "Asia", ], 
+         timeEffect = T, ineffDecrease = T)
+  model2 <- sfa(formula2, data = df1_p[df1_p$region == "Europe", ],
+         timeEffect = T, ineffDecrease = T)
+  final_result1[[i]] <- model1$mleLogl
+  final_result2[[i]] <- model2$mleLogl
+}
+
+loglik1 <- unlist(final_result1)
+order(loglik1, decreasing = TRUE) 
+loglik2 <- unlist(final_result2)
+order(loglik2, decreasing = TRUE)
+print(paste0(select_var[[5]], collapse = " + "))
+
+
+```
+
+
+```{r}
+### OLS & Time-varing sfa model
+model <- lm(lnTij ~ lnGDPit + lnGDPitC + lnPop + lnPopC + lnDISTij, df1)
+model0 <- sfa(lnTij ~ lnGDPit + lnGDPitC + lnPop + lnPopC + lnDISTij | BORDERij + CDij+ gejt + LANGij + lnGAPijt, df1_p, timeEffect = T, ineffDecrease = T)
+summary(model0)
+```
+
+```{r}
+### Time-invarient sfa model
+model1 <- sfa(lnTij ~ lnGDPit + lnGDPitC + lnPop + lnPopC + lnDISTij | BORDERij + CDij + gejt + LANGij + lnGAPijt, df1_p, timeEffect = F, ineffDecrease = FALSE)
+summary(model1)
+```
+
+```{r}
+# Test for inefficiency model exist
+# Time variant
+ll_ols <- -289.59684
+ll_sfa <-   -201.8328 
+ll_sfa2 <-  -224.2141
+LR <- -2 * (ll_ols - ll_sfa2)
+p <- 0.5 * (1 - pchisq(LR, df = 1))
+cat("LR test statistic =", LR, "\n")
+cat("p-value =", p, "\n")
+# Time invariant
+LR2 <- -2 * (ll_sfa2 - ll_sfa)
+p2 <- 0.5 * (1 - pchisq(LR2, df = 1))
+cat("LR test statistic =", LR2, "\n")
+cat("p-value =", p2, "\n")
+```
+
+```{r}
+# Calculate miu and test the validity
+eff <- efficiencies(model1)
+mean_eff <- mean(eff)
+mean_eff
+t.test(eff, mu = 1, alternative = "less")
+```
+
+
+```{r}
+# Roboustness Test (alternative dependent variable)
+# Time-varying inefficiency model
+model1_r1 <-sfa(lnTij ~ lnGDPit + lnGDPitC + lnPop + lnPopC + lnDISTij + lnwto_yearsjt| BORDERij + CDij + gejt + LANGij + lnGAPijt, df1_p, timeEffect = T, ineffDecrease = T)
+model1_r2 <-sfa(lnTij ~ lnGDPit + lnGDPitC + lnPop + lnPopC + lnDISTij + lnHEjt | BORDERij + CDij + gejt + LANGij + lnGAPijt, df1_p, timeEffect = T, ineffDecrease = T)
+model1_r3 <-sfa(lnTij ~ lnGDPit + lnGDPitC + lnPop + lnPopC + lnDISTij + tcmcaijt | BORDERij + CDij + gejt + LANGij + lnGAPijt, df1_p, timeEffect = T, ineffDecrease = T)
+summary(model1_r1)
+summary(model1_r2)
+summary(model1_r3)
+```
+```{r}
+eff1 <- efficiencies(model1_r1)
+t.test(eff1, mu = 1, alternative = "less")
+eff2 <- efficiencies(model1_r2)
+t.test(eff2, mu = 1, alternative = "less")
+eff3 <- efficiencies(model1_r3)
+t.test(eff3, mu = 1, alternative = "less")
+```
+
+
+```{r}
+# Heterogeneity Test for region
+model1_h_A <- sfa(lnTij ~ lnGDPit + lnGDPitC + lnPop + lnPopC + lnDISTij | BORDERij + CDij + gejt + LANGij + lnGAPijt, df1_p[df1_p$region == "Asia",], timeEffect = TRUE, ineffDecrease = TRUE)
+summary(model1_h_A)
+model1_h_E <- sfa(lnTij ~ lnGDPit + lnGDPitC + lnPop + lnPopC + lnDISTij | BORDERij + CDij + gejt + LANGij + lnGAPijt, df1_p[df1_p$region == "Europe",], timeEffect = TRUE, ineffDecrease = TRUE)
+summary(model1_h_E)
+```
+```{r}
+eff_A <- efficiencies(model1_h_A)
+t.test(eff_A, mu = 1, alternative = "less")
+eff_E <- efficiencies(model1_h_E)
+t.test(eff_E, mu = 1, alternative = "less")
+```
+
+
+
+```{r}
+### Extract the inefficiency part
+library(tidyr)
+ineff <- efficiencies(model0) 
+te <- exp(-ineff)
+te
+```
+
+```{r}
+### K-means clusters to category efficiency for all countries 
+### Visualization of categories
+
+set.seed(123)
+library(cluster)
+library(ggplot2)
+
+te <- as.data.frame(te)
+te$country <- rownames(te)
+
+te <- pivot_longer(te, cols = 1:8,
+                   names_to = "year", 
+                   values_to = "score")
+te$year = as.numeric(te$year)
+
+te_mu <- te %>%
+  group_by(country) %>%
+  summarise(mean = mean(score)) %>%
+  select(country, mean)
+
+clusters <- kmeans(te_mu$mean, centers = 3, nstart = 10)
+te_mu$cluster <- clusters$cluster
+te <- inner_join(te, te_mu, by = "country")
+
+te <- te %>%
+  mutate(region = case_when(
+  country %in% c( "India", "Bangladesh", "Pakistan", "Philippines", "Vietnam", "Malaysia", "Singapore", "Indonesia", "United Arab Emirates (UAE)", "Saudi Arabia", "Iran", "Jordan", "Egypt", "Israel") ~ "Asia",
+  country %in% c("Russia", "Ukraine", "Poland", "Bulgaria", "Romania", "Greece", "Croatia", "Lithuania", "Latvia", "Estonia", "Albania", "Turkey") ~ "Europe"
+  ))
+te %>% filter(cluster == 1) %>%
+  na.omit() %>%
+  ggplot(aes(x = year, y = score, colour = country, alpha = 0.8)) +
+  geom_line() +
+  geom_point(aes(x = year, y = score, colour = country, shape = region, size = 2, alpha = 0.8)) +
+  guides(size = "none",
+        alpha = "none",
+        colour = guide_legend(order = 1),
+        shape  = guide_legend(order = 2)) + 
+  scale_y_continuous(limits = c(0.4, 1)) +
+  theme_minimal() +
+  labs(
+    title = "TE Trend Changes for Medium-Efficiency Countries",
+    x = "Year",
+    y = "TE Score",
+    country = "Country",
+    shape = "Region"
+  ) +
+  scale_shape_manual(
+  values = c("Asia" = 16, "Europe" = 17),
+  labels = c("Asia", "Europe")
+)
+te %>% filter(cluster == 2) %>%
+  ggplot(aes(x = year, y = score, colour = country, alpha = 0.8)) +
+  geom_line() +
+  geom_point(aes(x = year, y = score, colour = country, shape = region, size = 2, alpha = 0.8)) +
+  guides(size = "none",
+        alpha = "none",
+        colour = guide_legend(order = 1),
+        shape  = guide_legend(order = 2)) + 
+  scale_y_continuous(limits = c(0.4, 1)) +
+  theme_minimal() +
+  labs(
+    title = "TE Trend Changes for High-Efficiency Countries",
+    x = "Year",
+    y = "TE Score",
+    country = "Country",
+    shape = "Region"
+  ) +
+  scale_shape_manual(
+  values = c("Asia" = 16, "Europe" = 17),
+  labels = c("Asia", "Europe")
+)
+te %>% filter(cluster == 3) %>%
+  ggplot(aes(x = year, y = score, colour = country, alpha = 0.8)) +
+  geom_line() +
+  geom_point(aes(x = year, y = score, colour = country, shape = region, size = 2, alpha = 0.8)) +
+  guides(size = "none",
+        alpha = "none",
+        colour = guide_legend(order = 1),
+        shape  = guide_legend(order = 2)) + 
+  scale_y_continuous(limits = c(0.4, 1)) + 
+  theme_minimal() +
+  labs(
+    title = "TE Trend Changes for Low-Efficiency Countries",
+    x = "Year",
+    y = "TE Score",
+    country = "Country",
+    shape = "Region"
+  ) +
+  scale_shape_manual(
+  values = c("Asia" = 16, "Europe" = 17),
+  labels = c("Asia", "Europe")
+)
+```
+
